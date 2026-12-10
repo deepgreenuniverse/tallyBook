@@ -37,6 +37,7 @@ jobs:
           echo "url=$URL" >> $GITHUB_OUTPUT
           echo "## Preview URL" >> $GITHUB_STEP_SUMMARY
           echo "$URL" >> $GITHUB_STEP_SUMMARY
+          echo "::notice title=Deploy URL::$URL"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
