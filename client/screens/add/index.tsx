@@ -17,16 +17,18 @@ import { Ionicons } from '@expo/vector-icons';
 import Toast from 'react-native-toast-message';
 import { Screen } from '@/components/Screen';
 import { useTheme } from '@/contexts/ThemeContext';
-import { StorageService, RENOVATION_CATEGORIES } from '@/utils/renovation';
+import { StorageService, RENOVATION_CATEGORIES, REFUND_SUBCATEGORY, RecordType } from '@/utils/renovation';
 
 export default function AddRecordPage() {
   const { colors, theme } = useTheme();
   const insets = useSafeAreaInsets();
+  const [recordType, setRecordType] = useState<RecordType>('expense');
   const [amount, setAmount] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('');
   const [selectedSubCategory, setSelectedSubCategory] = useState('');
   const [customNote, setCustomNote] = useState('');
 
+  const isRefundMode = recordType === 'refund';
   const currentCategory = RENOVATION_CATEGORIES.find((c) => c.id === selectedCategory);
 
   // 格式化金额（加千分位）
@@ -51,24 +53,27 @@ export default function AddRecordPage() {
   const handleSubmit = async () => {
     const numAmount = parseFloat(amount);
     if (!numAmount || numAmount <= 0) {
-      Toast.show({ type: 'error', text1: '请输入金额' });
+      Toast.show({ type: 'error', text1: isRefundMode ? '请输入退款金额' : '请输入金额' });
       return;
     }
 
     await StorageService.addRecord({
       amount: numAmount,
-      category: selectedCategory || 'other',
-      subCategory: selectedSubCategory || customNote || '其他',
+      category: selectedCategory || (isRefundMode ? '' : 'other'),
+      subCategory: isRefundMode ? REFUND_SUBCATEGORY : (selectedSubCategory || customNote || '其他'),
       room: '',
       note: customNote,
       date: new Date().toISOString(),
+      type: recordType,
     });
 
     setAmount('');
     setSelectedCategory('');
     setSelectedSubCategory('');
     setCustomNote('');
-    Toast.show({ type: 'success', text1: '已记录' });
+    // 冲账是偶发动作，提交后回到支出模式，避免下次误记
+    setRecordType('expense');
+    Toast.show({ type: 'success', text1: isRefundMode ? `已冲减 ¥${numAmount.toFixed(2)}` : '已记录' });
   };
 
   return (
@@ -80,16 +85,38 @@ export default function AddRecordPage() {
 
       <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <ScrollView style={styles.flex} contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + 60 }]} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
-          {/* 标题 */}
-          <Text style={[styles.title, { color: colors.text }]}>记一笔</Text>
+          {/* 标题 + 支出/冲账开关 */}
+          <View style={styles.header}>
+            <Text style={[styles.title, { color: colors.text }]}>{isRefundMode ? '冲一笔' : '记一笔'}</Text>
+            <View style={[styles.typeSwitch, { backgroundColor: colors.cardBg, borderColor: colors.cardBorder }]}>
+              <TouchableOpacity
+                style={[styles.typePill, !isRefundMode && { backgroundColor: colors.primary }]}
+                onPress={() => setRecordType('expense')}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.typeText, { color: !isRefundMode ? '#FFFFFF' : colors.textSecondary }]}>支出</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.typePill, isRefundMode && { backgroundColor: colors.success }]}
+                onPress={() => setRecordType('refund')}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.typeText, { color: isRefundMode ? '#FFFFFF' : colors.textSecondary }]}>冲账</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
 
           {/* 金额 */}
           <View style={styles.amountCard}>
-            <BlurView intensity={theme === 'dark' ? 30 : 20} tint={theme} style={[styles.amountBlur, { backgroundColor: colors.cardBg }]}>
+            <BlurView
+              intensity={theme === 'dark' ? 30 : 20}
+              tint={theme}
+              style={[styles.amountBlur, { backgroundColor: colors.cardBg }, isRefundMode && { borderWidth: 1, borderColor: `${colors.success}55` }]}
+            >
               <View style={styles.amountRow}>
-                <Text style={[styles.currency, { color: colors.textMuted }]}>¥</Text>
+                <Text style={[styles.currency, { color: isRefundMode ? colors.success : colors.textMuted }]} numberOfLines={1}>{isRefundMode ? '+¥' : '¥'}</Text>
                 <TextInput
-                  style={[styles.amountInput, { color: colors.text }]}
+                  style={[styles.amountInput, { color: isRefundMode ? colors.success : colors.text }]}
                   placeholder="0.00"
                   placeholderTextColor={theme === 'dark' ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.2)'}
                   keyboardType="decimal-pad"
@@ -98,12 +125,15 @@ export default function AddRecordPage() {
                   autoFocus
                 />
               </View>
+              {isRefundMode && (
+                <Text style={[styles.refundHint, { color: colors.textMuted }]}>这笔金额会从累计支出里减掉，明细显示为 +¥</Text>
+              )}
             </BlurView>
           </View>
 
           {/* 类别 */}
           <View style={styles.section}>
-            <Text style={[styles.sectionTitle, { color: colors.textMuted }]}>类别（可选）</Text>
+            <Text style={[styles.sectionTitle, { color: colors.textMuted }]}>{isRefundMode ? '冲减哪类支出（可选）' : '类别（可选）'}</Text>
             <View style={styles.categoryGrid}>
               {RENOVATION_CATEGORIES.map((cat) => (
                 <Pressable
@@ -131,8 +161,8 @@ export default function AddRecordPage() {
             </View>
           </View>
 
-          {/* 细项（选中类别后显示） */}
-          {currentCategory && (
+          {/* 细项（选中类别后显示；冲账不需要细项） */}
+          {currentCategory && !isRefundMode && (
             <View style={styles.section}>
               <Text style={[styles.sectionTitle, { color: colors.textMuted }]}>细项（可选）</Text>
               <View style={styles.subGrid}>
@@ -171,8 +201,11 @@ export default function AddRecordPage() {
 
           {/* 提交 */}
           <TouchableOpacity style={styles.submitBtn} onPress={handleSubmit}>
-            <LinearGradient colors={theme === 'dark' ? ['#00B8D4', '#00E5FF'] : ['#2266FF', '#448AFF']} style={styles.submitGradient}>
-              <Text style={styles.submitText}>记录支出</Text>
+            <LinearGradient
+              colors={isRefundMode ? ['#00994D', '#00C853'] : theme === 'dark' ? ['#00B8D4', '#00E5FF'] : ['#2266FF', '#448AFF']}
+              style={styles.submitGradient}
+            >
+              <Text style={styles.submitText}>{isRefundMode ? '记入冲账' : '记录支出'}</Text>
             </LinearGradient>
           </TouchableOpacity>
         </ScrollView>
@@ -185,11 +218,16 @@ const styles = StyleSheet.create({
   container: { flex: 1 },
   flex: { flex: 1 },
   content: { padding: 20, paddingBottom: 80 },
-  title: { fontSize: 28, fontWeight: '700', marginTop: 60, marginBottom: 24 },
+  title: { fontSize: 28, fontWeight: '700' },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 60, marginBottom: 24 },
+  typeSwitch: { flexDirection: 'row', padding: 3, borderRadius: 20, borderWidth: 1, gap: 2 },
+  typePill: { paddingHorizontal: 14, paddingVertical: 6, borderRadius: 16 },
+  typeText: { fontSize: 13, fontWeight: '600' },
+  refundHint: { fontSize: 11, textAlign: 'center', marginTop: 10 },
   amountCard: { borderRadius: 16, overflow: 'hidden', marginBottom: 32 },
   amountBlur: { padding: 24 },
   amountRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
-  currency: { fontSize: 32, marginRight: 8 },
+  currency: { fontSize: 32, marginRight: 8, flexShrink: 0 },
   amountInput: { fontSize: 48, fontWeight: '700', minWidth: 200, textAlign: 'center', letterSpacing: 2 },
   section: { marginBottom: 20 },
   sectionTitle: { fontSize: 13, marginBottom: 10 },

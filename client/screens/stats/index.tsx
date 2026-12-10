@@ -20,7 +20,18 @@ import { Ionicons } from '@expo/vector-icons';
 import Toast from 'react-native-toast-message';
 import { Screen } from '@/components/Screen';
 import { useTheme } from '@/contexts/ThemeContext';
-import { StorageService, RenovationRecord, RENOVATION_CATEGORIES, getCategoryInfo } from '@/utils/renovation';
+import { StorageService, RenovationRecord, RENOVATION_CATEGORIES, getCategoryInfo, isRefund, signedAmount, sumSigned, REFUND_SUBCATEGORY } from '@/utils/renovation';
+
+// 金额输入统一格式化：只留数字和一个小数点，限制整数 7 位、小数 2 位
+const formatMoneyInput = (value: string) => {
+  const cleaned = value.replace(/[^\d.]/g, '');
+  const parts = cleaned.split('.');
+  if (parts.length > 2) return parts[0] + '.' + parts.slice(1).join('');
+  if (parts[1] && parts[1].length > 2) parts[1] = parts[1].slice(0, 2);
+  if (parts[0].length > 7) parts[0] = parts[0].slice(0, 7);
+  const intPart = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return parts.length > 1 ? intPart + '.' + parts[1] : intPart;
+};
 
 export default function StatsPage() {
   const { colors, theme, toggleTheme } = useTheme();
@@ -36,6 +47,11 @@ export default function StatsPage() {
   const [editingRecord, setEditingRecord] = useState<RenovationRecord | null>(null);
   const [editAmount, setEditAmount] = useState('');
   const [editNote, setEditNote] = useState('');
+  // 冲账弹窗
+  const [showRefundModal, setShowRefundModal] = useState(false);
+  const [refundAmount, setRefundAmount] = useState('');
+  const [refundNote, setRefundNote] = useState('');
+  const [refundCategory, setRefundCategory] = useState('');
 
   // 月份列表（从记录中提取）
   const months = [...new Set(records.map((r) => r.date.slice(0, 7)))].sort().reverse();
@@ -45,16 +61,20 @@ export default function StatsPage() {
     ? records.filter((r) => r.date.startsWith(monthFilter))
     : records;
 
-  // 统计数据（基于筛选后）
-  const total = filteredRecords.reduce((sum, r) => sum + r.amount, 0);
+  // 统计数据（基于筛选后）：退款冲账按负数计入
+  const total = sumSigned(filteredRecords);
+  const refundedTotal = filteredRecords
+    .filter((r) => isRefund(r))
+    .reduce((sum: number, r: RenovationRecord) => sum + r.amount, 0);
+  const refundCount = filteredRecords.filter((r) => isRefund(r)).length;
   const remaining = budget > 0 ? budget - total : 0;
-  const percent = budget > 0 ? Math.min((total / budget) * 100, 100) : 0;
+  const percent = budget > 0 ? Math.max(0, Math.min((total / budget) * 100, 100)) : 0;
 
-  // 按类别统计
+  // 按类别统计（退款冲减所属类别）
   const categoryStats = RENOVATION_CATEGORIES.map((cat) => ({
     ...cat,
-    total: filteredRecords.filter((r) => r.category === cat.id).reduce((sum, r) => sum + r.amount, 0),
-  })).filter((c) => c.total > 0).sort((a, b) => b.total - a.total);
+    total: sumSigned(filteredRecords.filter((r) => r.category === cat.id)),
+  })).filter((c) => Math.abs(c.total) > 0.004).sort((a, b) => b.total - a.total);
 
   // 加载数据
   const loadData = useCallback(async () => {
@@ -82,6 +102,37 @@ export default function StatsPage() {
     if (parts[1] && parts[1].length > 2) parts[1] = parts[1].slice(0, 2);
     const intPart = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
     setBudgetInput(parts.length > 1 ? intPart + '.' + parts[1] : intPart);
+  };
+
+  // 打开冲账弹窗
+  const openRefundModal = () => {
+    setRefundAmount('');
+    setRefundNote('');
+    setRefundCategory('');
+    setShowRefundModal(true);
+  };
+
+  // 记一笔冲账：金额存正数，类型标记为 refund，统计时减掉
+  // 冲账不选类别时留空，避免把退款算进「其他」分类拉低占比
+  const handleRefundConfirm = async () => {
+    const num = parseFloat(refundAmount.replace(/,/g, ''));
+    if (!num || num <= 0) {
+      Alert.alert('提示', '请输入退款金额');
+      return;
+    }
+    await StorageService.addRecord({
+      amount: num,
+      category: refundCategory || '',
+      subCategory: REFUND_SUBCATEGORY,
+      room: '',
+      note: refundNote.slice(0, 20),
+      date: new Date().toISOString(),
+      type: 'refund',
+    });
+    const data = await StorageService.getRecords();
+    setRecords(data);
+    setShowRefundModal(false);
+    Toast.show({ type: 'success', text1: `已冲减 ¥${formatAmount(num)}` });
   };
 
   // 设置预算
@@ -150,7 +201,10 @@ export default function StatsPage() {
       const [y, m] = monthFilter.split('-');
       lines.push(`${y}年${parseInt(m)}月`);
     }
-    lines.push(`累计支出：¥${formatAmount(total)}（${filteredRecords.length} 笔）`);
+    lines.push(`累计支出：${moneyText(total)}（${filteredRecords.length} 笔）`);
+    if (refundCount > 0) {
+      lines.push(`已退冲账：-¥${formatAmount(refundedTotal)}（${refundCount} 笔）`);
+    }
     if (budget > 0) {
       const r = budget - total;
       lines.push(`预算：¥${formatAmount(budget)}  ${r >= 0 ? '剩余 ¥' + formatAmount(r) : '超支 ¥' + formatAmount(Math.abs(r))}`);
@@ -172,6 +226,8 @@ export default function StatsPage() {
   };
 
   const formatAmount = (num: number) => num.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  // 负数把减号放到货币符号前面，¥-200 看着别扭
+  const moneyText = (num: number) => `${num < 0 ? '-' : ''}¥${formatAmount(Math.abs(num))}`;
   const formatDate = (str: string) => {
     const d = new Date(str);
     const month = (d.getMonth() + 1).toString().padStart(2, '0');
@@ -243,16 +299,32 @@ export default function StatsPage() {
                 <Text style={[styles.totalLabel, { color: '#00E5FF' }]}>
                   {monthFilter ? `${monthLabel(monthFilter)} 支出` : '累计支出'}
                 </Text>
-                <Text style={[styles.totalValue, { color: '#00E5FF' }]}>¥{formatAmount(total)}</Text>
+                <Text style={[styles.totalValue, { color: '#00E5FF' }]}>{moneyText(total)}</Text>
                 <Text style={[styles.totalCount, { color: 'rgba(0,229,255,0.5)' }]}>{filteredRecords.length} 笔</Text>
+                {refundCount > 0 && (
+                  <View style={styles.refundBadge}>
+                    <Ionicons name="arrow-undo-outline" size={12} color={colors.success} />
+                    <Text style={[styles.refundBadgeText, { color: colors.success }]}>
+                      已冲减 ¥{formatAmount(refundedTotal)} · {refundCount} 笔
+                    </Text>
+                  </View>
+                )}
               </LinearGradient>
             ) : (
               <BlurView intensity={15} tint="light" style={[styles.totalBlur, { backgroundColor: colors.cardBg }]}>
                 <Text style={[styles.totalLabel, { color: colors.textSecondary }]}>
                   {monthFilter ? `${monthLabel(monthFilter)} 支出` : '累计支出'}
                 </Text>
-                <Text style={[styles.totalValue, { color: colors.danger }]}>¥{formatAmount(total)}</Text>
+                <Text style={[styles.totalValue, { color: colors.danger }]}>{moneyText(total)}</Text>
                 <Text style={[styles.totalCount, { color: colors.textMuted }]}>{filteredRecords.length} 笔</Text>
+                {refundCount > 0 && (
+                  <View style={styles.refundBadge}>
+                    <Ionicons name="arrow-undo-outline" size={12} color={colors.success} />
+                    <Text style={[styles.refundBadgeText, { color: colors.success }]}>
+                      已冲减 ¥{formatAmount(refundedTotal)} · {refundCount} 笔
+                    </Text>
+                  </View>
+                )}
               </BlurView>
             )}
           </View>
@@ -290,7 +362,7 @@ export default function StatsPage() {
                   <View key={cat.id} style={[styles.categoryItem, { backgroundColor: colors.cardBg }]}>
                     <View style={[styles.catDot, { backgroundColor: cat.color }]} />
                     <Text style={[styles.catName, { color: colors.textSecondary }]}>{cat.name}</Text>
-                    <Text style={[styles.catAmount, { color: colors.text }]}>¥{formatAmount(cat.total)}</Text>
+                    <Text style={[styles.catAmount, { color: cat.total < 0 ? colors.success : colors.text }]}>{moneyText(cat.total)}</Text>
                   </View>
                 ))}
               </View>
@@ -310,26 +382,30 @@ export default function StatsPage() {
             ) : (
               filteredRecords.map((record) => {
                 const cat = getCategoryInfo(record.category);
+                const refund = isRefund(record);
+                const tone = refund ? colors.success : cat.color;
                 return (
                   <View key={record.id} style={styles.recordCard}>
                     <View style={styles.recordRow}>
                       <TouchableOpacity
-                        style={[styles.recordRowTouch, { backgroundColor: colors.cardBg }]}
+                        style={[styles.recordRowTouch, { backgroundColor: colors.cardBg }, refund && { borderWidth: 1, borderColor: `${colors.success}40` }]}
                         onPress={() => handleRecordPress(record)}
                         onLongPress={() => handleDeletePress(record.id)}
                         activeOpacity={0.8}
                       >
                         <BlurView intensity={theme === 'dark' ? 20 : 10} tint={theme} style={[styles.recordBlur, { backgroundColor: 'transparent' }]}>
                           <View style={styles.recordInner}>
-                            <View style={[styles.recordIcon, { backgroundColor: `${cat.color}20` }]}>
-                              <Ionicons name={cat.icon as any} size={16} color={cat.color} />
+                            <View style={[styles.recordIcon, { backgroundColor: `${tone}20` }]}>
+                              <Ionicons name={refund ? 'arrow-undo-outline' : (cat.icon as any)} size={16} color={tone} />
                             </View>
                             <View style={styles.recordInfo}>
-                              <Text style={[styles.recordSub, { color: colors.text }]}>{record.subCategory}</Text>
-                              <Text style={[styles.recordMeta, { color: colors.textMuted }]}>{cat.name}{record.note ? ` · ${record.note}` : ''}</Text>
+                              <Text style={[styles.recordSub, { color: colors.text }]}>{refund ? '退款冲账' : record.subCategory}</Text>
+                              <Text style={[styles.recordMeta, { color: colors.textMuted }]}>{refund ? (record.note || '冲减已支出') : `${cat.name}${record.note ? ` · ${record.note}` : ''}`}</Text>
                             </View>
                             <View style={styles.recordRight}>
-                              <Text style={[styles.recordAmount, { color: colors.danger }]}>-¥{formatAmount(record.amount)}</Text>
+                              <Text style={[styles.recordAmount, { color: refund ? colors.success : colors.danger }]}>
+                                {refund ? '+' : '-'}¥{formatAmount(record.amount)}
+                              </Text>
                               <Text style={[styles.recordDate, { color: colors.textMuted }]}>{formatDate(record.date)}</Text>
                             </View>
                           </View>
@@ -350,6 +426,16 @@ export default function StatsPage() {
                 );
               })
             )}
+
+            {/* 冲账入口：退款就从这里平账 */}
+            <TouchableOpacity
+              style={[styles.refundEntry, { borderColor: `${colors.success}55`, backgroundColor: `${colors.success}0F` }]}
+              onPress={openRefundModal}
+              activeOpacity={0.75}
+            >
+              <Ionicons name="arrow-undo-outline" size={16} color={colors.success} />
+              <Text style={[styles.refundEntryText, { color: colors.success }]}>收到退款？记一笔冲账，支出自动减掉</Text>
+            </TouchableOpacity>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -385,7 +471,7 @@ export default function StatsPage() {
         <View style={styles.modalOverlay}>
           <TouchableOpacity style={styles.modalBackdrop} onPress={() => setShowEditModal(false)} />
           <View style={[styles.modalCardContent, { backgroundColor: colors.modalBg }]}>
-            <Text style={[styles.modalTitle, { color: colors.text }]}>编辑记录</Text>
+            <Text style={[styles.modalTitle, { color: colors.text }]}>{editingRecord && isRefund(editingRecord) ? '编辑冲账' : '编辑记录'}</Text>
             <Text style={[styles.editLabel, { color: colors.textMuted }]}>金额</Text>
             <View style={[styles.editInputRow, { backgroundColor: theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.05)' }]}>
               <Text style={[styles.modalCurrency, { color: colors.textMuted }]}>¥</Text>
@@ -417,6 +503,79 @@ export default function StatsPage() {
               </TouchableOpacity>
             </View>
           </View>
+        </View>
+      </Modal>
+
+      {/* 冲账弹窗：退款记一笔，累计支出直接减掉 */}
+      <Modal visible={showRefundModal} transparent animationType="fade">
+        <View style={styles.modalOverlay}>
+          <TouchableOpacity style={styles.modalBackdrop} onPress={() => setShowRefundModal(false)} />
+          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.modalKAV}>
+            <View style={[styles.modalCardContent, { backgroundColor: colors.modalBg }]}>
+              <View style={[styles.refundIconWrap, { backgroundColor: `${colors.success}1A` }]}>
+                <Ionicons name="arrow-undo-outline" size={26} color={colors.success} />
+              </View>
+              <Text style={[styles.modalTitle, { color: colors.text, marginBottom: 8 }]}>退款冲账</Text>
+              <Text style={[styles.modalDesc, { color: colors.textMuted, marginBottom: 20 }]}>
+                输入退款金额，累计支出自动减掉
+              </Text>
+              <View style={[styles.modalInputWrapper, { backgroundColor: theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.05)', borderWidth: 1, borderColor: `${colors.success}40` }]}>
+                <Text style={[styles.modalCurrency, { color: colors.success }]}>+¥</Text>
+                <TextInput
+                  style={[styles.modalInputField, { color: colors.success }]}
+                  placeholder="0.00"
+                  placeholderTextColor={colors.textMuted}
+                  keyboardType="decimal-pad"
+                  value={formatMoneyInput(refundAmount)}
+                  onChangeText={(v) => setRefundAmount(v.replace(/,/g, ''))}
+                  autoFocus
+                />
+              </View>
+
+              <Text style={[styles.refundFieldLabel, { color: colors.textMuted }]}>冲减哪类支出（可选）</Text>
+              <View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.refundCatRow}>
+                  <TouchableOpacity
+                    style={[styles.refundCatChip, { borderColor: refundCategory === '' ? colors.success : colors.cardBorder, backgroundColor: refundCategory === '' ? `${colors.success}18` : 'transparent' }]}
+                    onPress={() => setRefundCategory('')}
+                  >
+                    <Text style={[styles.refundCatText, { color: refundCategory === '' ? colors.success : colors.textSecondary }]}>不分类</Text>
+                  </TouchableOpacity>
+                  {RENOVATION_CATEGORIES.map((cat) => (
+                    <TouchableOpacity
+                      key={cat.id}
+                      style={[styles.refundCatChip, { borderColor: refundCategory === cat.id ? cat.color : colors.cardBorder, backgroundColor: refundCategory === cat.id ? `${cat.color}18` : 'transparent' }]}
+                      onPress={() => setRefundCategory(refundCategory === cat.id ? '' : cat.id)}
+                    >
+                      <Text style={[styles.refundCatText, { color: refundCategory === cat.id ? cat.color : colors.textSecondary }]}>{cat.name}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </ScrollView>
+              </View>
+
+              <TextInput
+                style={[styles.editNoteInput, { backgroundColor: theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.05)', color: colors.text, borderColor: colors.cardBorder }]}
+                value={refundNote}
+                onChangeText={(v) => setRefundNote(v.slice(0, 20))}
+                maxLength={20}
+                placeholder="退款原因，如：退货（可选）"
+                placeholderTextColor={colors.textMuted}
+              />
+
+              <View style={styles.modalBtns}>
+                <TouchableOpacity style={[styles.modalCancel, { backgroundColor: theme === 'dark' ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)' }]} onPress={() => setShowRefundModal(false)}>
+                  <Text style={[styles.modalCancelText, { color: colors.textSecondary }]}>取消</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.modalConfirm} onPress={handleRefundConfirm}>
+                  <LinearGradient colors={['#00994D', '#00C853']} style={styles.modalConfirmGrad}>
+                    <Text style={styles.modalConfirmText}>
+                      {refundAmount ? `冲减 ¥${formatMoneyInput(refundAmount)}` : '确认冲账'}
+                    </Text>
+                  </LinearGradient>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
         </View>
       </Modal>
 
@@ -474,6 +633,16 @@ const styles = StyleSheet.create({
   totalLabel: { fontSize: 13, marginBottom: 8 },
   totalValue: { fontSize: 42, fontWeight: '700', letterSpacing: -1 },
   totalCount: { fontSize: 13, marginTop: 6 },
+  refundBadge: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 8, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 10, backgroundColor: 'rgba(0,200,83,0.10)' },
+  refundBadgeText: { fontSize: 11, fontWeight: '600' },
+  refundEntry: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 4, paddingVertical: 14, borderRadius: 12, borderWidth: 1, borderStyle: 'dashed' },
+  refundEntryText: { fontSize: 13, fontWeight: '600' },
+  refundIconWrap: { width: 52, height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginBottom: 12 },
+  refundFieldLabel: { fontSize: 12, marginBottom: 8 },
+  refundCatRow: { gap: 8, paddingRight: 12, paddingBottom: 16 },
+  refundCatChip: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 14, borderWidth: 1 },
+  refundCatText: { fontSize: 13, fontWeight: '600' },
+  modalKAV: { width: '100%', alignItems: 'center' },
   budgetCard: { borderRadius: 14, overflow: 'hidden', marginBottom: 20 },
   budgetBlur: { padding: 16 },
   budgetHeader: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 12 },

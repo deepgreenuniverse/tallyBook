@@ -1,5 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+// 支出会累加，退款冲账会从累计里减掉
+export type RecordType = 'expense' | 'refund';
+
 export interface RenovationRecord {
   id: string;
   amount: number;
@@ -8,7 +11,24 @@ export interface RenovationRecord {
   room: string;
   note: string;
   date: string;
+  // 历史数据没有该字段，一律当作支出
+  type?: RecordType;
 }
+
+export const REFUND_SUBCATEGORY = '退款冲账';
+
+export const getRecordType = (record: Pick<RenovationRecord, 'type'>): RecordType =>
+  record.type === 'refund' ? 'refund' : 'expense';
+
+export const isRefund = (record: Pick<RenovationRecord, 'type'>): boolean =>
+  getRecordType(record) === 'refund';
+
+// 支出为正、退款为负，求和与正负号展示都走这里
+export const signedAmount = (record: Pick<RenovationRecord, 'type' | 'amount'>): number =>
+  isRefund(record) ? -record.amount : record.amount;
+
+export const sumSigned = (records: Pick<RenovationRecord, 'type' | 'amount'>[]): number =>
+  records.reduce((sum, r) => sum + signedAmount(r), 0);
 
 const STORAGE_KEY = '@renovation_records';
 const BUDGET_KEY = '@renovation_budget';
