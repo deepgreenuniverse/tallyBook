@@ -30,9 +30,10 @@ jobs:
         id: deploy
         run: |
           npm install -g wrangler
-          BRANCH=$(git rev-parse --abbrev-ref HEAD)
-          wrangler pages deploy client/dist --project-name=tallybook --branch=$BRANCH 2>&1 | tee /tmp/deploy.log
-          URL=$(grep -oP 'https://[a-z0-9]+\.tallybook\.pages\.dev' /tmp/deploy.log || echo "not-found")
+          # actions/checkout 拉的是 detached HEAD，git 取不到分支名（会得到 HEAD），必须用 github.ref_name
+          BRANCH="${{ github.ref_name }}"
+          wrangler pages deploy client/dist --project-name=tallybook --branch="$BRANCH" 2>&1 | tee /tmp/deploy.log
+          URL=$(grep -oE 'https://[a-z0-9.-]+\.pages\.dev' /tmp/deploy.log | tail -1 || echo "not-found")
           echo "url=$URL" >> $GITHUB_OUTPUT
           echo "## Preview URL" >> $GITHUB_STEP_SUMMARY
           echo "$URL" >> $GITHUB_STEP_SUMMARY
